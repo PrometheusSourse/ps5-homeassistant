@@ -21,6 +21,10 @@ int http_parse_content_length(const char* headers, const char* headers_end, size
 int http_request(int port, const char* method, const char* path, const char* body, char* out, size_t out_cap,
                  int timeout_ms);
 
+/* Binary GET to http://127.0.0.1:port/path. Stores the raw response body in out and its byte length in *out_len.
+   Returns the HTTP status, or a negative value on network error or truncation. */
+int http_get_bytes(int port, const char* path, unsigned char* out, size_t out_cap, size_t* out_len, int timeout_ms);
+
 /* Fetches http://host:port/path into a file (written through a temporary file). 0, or -1 when it fails or the
    answer is not 200 or larger than max_bytes. */
 int http_download(const char* host, int port, const char* path, const char* file, size_t max_bytes, int timeout_ms);

@@ -249,7 +249,9 @@ bool appdb_find_icon(const char* title_id, char* path_out, size_t cap)
 	if (!valid_title_id(title_id)) return false;
 	static const char* const ROOTS[] = {
 		"/user/appmeta",
+		"/user/appmeta/external",
 		"/system_data/priv/appmeta",
+		"/system_data/priv/appmeta/external",
 	};
 	for (size_t i = 0; i < sizeof(ROOTS) / sizeof(ROOTS[0]); i++) {
 		char path[256];

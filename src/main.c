@@ -298,22 +298,37 @@ static int publish_state(mqtt* m, const readings* r)
 /* Publishes the running game's icon0.png over MQTT (image entity) when the active game changes. */
 static char g_icon_published[16];
 
+static bool is_valid_png(const unsigned char* data, size_t len)
+{
+	static const unsigned char PNG_SIG[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+	return len >= sizeof(PNG_SIG) && memcmp(data, PNG_SIG, sizeof(PNG_SIG)) == 0;
+}
+
 static int publish_game_icon(mqtt* m, const readings* r)
 {
 	const char* tid = (r->game_running && r->game_id[0]) ? r->game_id : "";
 	if (strcmp(tid, g_icon_published) == 0) return 0;
 	snprintf(g_icon_published, sizeof(g_icon_published), "%s", tid);
-	if (!tid[0]) return mqtt_publish(m, topic("game_icon"), "", 0, 1);
+	/* Never publish an empty 0-byte payload to MQTT image_topic: Home Assistant returns HTTP 500 on empty image. */
+	if (!tid[0]) return 0;
+	static unsigned char png[240 * 1024];
+	size_t n = 0;
+	/* 1. Try ShadowMountPlus thumbnail first (small, pre-scaled PNG that works for mounted/homebrew/retail titles). */
+	char url[128];
+	snprintf(url, sizeof(url), "/api/v1/games/icon?title_id=%s&size=thumb", tid);
+	if (http_get_bytes(SHADOWMOUNT_PORT, url, png, sizeof(png), &n, 2000) == 200 && is_valid_png(png, n)) {
+		return mqtt_publish(m, topic("game_icon"), png, n, 1);
+	}
+	/* 2. Fallback to local PS5 appmeta icon0.png (official / non-ShadowMount titles). */
 	char path[256];
-	if (!appdb_find_icon(tid, path, sizeof(path))) return mqtt_publish(m, topic("game_icon"), "", 0, 1);
+	if (!appdb_find_icon(tid, path, sizeof(path))) return 0;
 	struct stat st;
-	if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 240 * 1024) return 0;
+	if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > (off_t)sizeof(png)) return 0;
 	FILE* f = fopen(path, "rb");
 	if (!f) return 0;
-	static unsigned char png[240 * 1024];
-	size_t n = fread(png, 1, (size_t)st.st_size, f);
+	n = fread(png, 1, (size_t)st.st_size, f);
 	fclose(f);
-	if (n != (size_t)st.st_size) return 0;
+	if (n != (size_t)st.st_size || !is_valid_png(png, n)) return 0;
 	return mqtt_publish(m, topic("game_icon"), png, n, 1);
 }
 

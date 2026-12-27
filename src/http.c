@@ -229,6 +229,61 @@ int http_request(int port, const char* method, const char* path, const char* bod
 	return status;
 }
 
+int http_get_bytes(int port, const char* path, unsigned char* out, size_t out_cap, size_t* out_len, int timeout_ms)
+{
+	if (out_len) *out_len = 0;
+	if (!out || out_cap < 32) return -1;
+	long long deadline = now_ms() + timeout_ms;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return -1;
+	set_timeout(fd, timeout_ms < SOCKET_TIMEOUT_MS ? timeout_ms : SOCKET_TIMEOUT_MS);
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return -2;
+	}
+	char head[512];
+	int hlen = snprintf(head, sizeof(head), "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+	if (hlen <= 0 || (size_t)hlen >= sizeof(head) || send_all(fd, head, (size_t)hlen, deadline) < 0) {
+		close(fd);
+		return -3;
+	}
+	size_t got = 0;
+	int truncated = 0;
+	while (got < out_cap && now_ms() <= deadline) {
+		ssize_t n = recv(fd, out + got, out_cap - got, 0);
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR) continue;
+			break;
+		}
+		got += (size_t)n;
+	}
+	if (got >= out_cap) {
+		unsigned char extra;
+		if (recv(fd, &extra, 1, MSG_DONTWAIT) > 0) truncated = 1;
+	}
+	close(fd);
+	if (truncated) return -5;
+	if (got < 12 || memcmp(out, "HTTP/", 5) != 0) return -4;
+	int status = atoi((const char*)out + 9);
+	size_t body_off = 0;
+	for (size_t i = 0; i + 3 < got; i++) {
+		if (memcmp(out + i, "\r\n\r\n", 4) == 0) {
+			body_off = i + 4;
+			break;
+		}
+	}
+	if (body_off == 0) return -4;
+	size_t len = got - body_off;
+	if (len > 0) memmove(out, out + body_off, len);
+	if (out_len) *out_len = len;
+	return status;
+}
+
 int http_download(const char* host, int port, const char* path, const char* file, size_t max_bytes, int timeout_ms)
 {
 	char service[8];
