@@ -107,17 +107,19 @@ static int read_db_file(const char* path, appdb_entry* out, int cap, long long* 
 	}
 	if (sqlite3_deserialize(db, "main", buf, size, size,
 	                        SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY) == SQLITE_OK) {
-		/* Try PS5 appinfo.db schema first (with CATEGORY join), then app.db tbl_contentinfo variants. */
+		/* Try PS5 appinfo.db schema first (with CATEGORY_TYPE / CATEGORY join), then app.db tbl_contentinfo variants. */
 		static const char* const QUERIES[] = {
-			"SELECT t.titleId, t.val, coalesce(c.val, '') FROM tbl_appinfo t "
+			"SELECT t.titleId, t.val, coalesce(CAST(ct.val AS TEXT), CAST(c.val AS TEXT), '') FROM tbl_appinfo t "
+			"LEFT JOIN tbl_appinfo ct ON ct.titleId = t.titleId AND ct.key = 'CATEGORY_TYPE' "
 			"LEFT JOIN tbl_appinfo c ON c.titleId = t.titleId AND c.key = 'CATEGORY' "
 			"WHERE t.key = 'TITLE' AND t.val IS NOT NULL AND t.val != '' "
 			"ORDER BY lower(t.val), t.titleId LIMIT ?1",
 			"SELECT titleId, json_extract(AppInfoJson, '$.TITLE') AS name, "
-			"coalesce(json_extract(AppInfoJson, '$.CATEGORY'), '') FROM tbl_contentinfo "
+			"coalesce(CAST(json_extract(AppInfoJson, '$.CATEGORY_TYPE') AS TEXT), "
+			"CAST(json_extract(AppInfoJson, '$.CATEGORY') AS TEXT), '') FROM tbl_contentinfo "
 			"WHERE json_valid(AppInfoJson) AND json_type(AppInfoJson, '$.TITLE') = 'text' "
 			"ORDER BY lower(name), titleId LIMIT ?1",
-			"SELECT titleId, titleName, coalesce(category, '') FROM tbl_contentinfo "
+			"SELECT titleId, titleName, coalesce(CAST(categoryType AS TEXT), '') FROM tbl_contentinfo "
 			"WHERE titleName IS NOT NULL AND titleName != '' ORDER BY lower(titleName), titleId LIMIT ?1",
 			"SELECT titleId, titleName, '' FROM tbl_contentinfo "
 			"WHERE titleName IS NOT NULL AND titleName != '' ORDER BY lower(titleName), titleId LIMIT ?1",
@@ -169,7 +171,10 @@ const char* appdb_lookup_name(const appdb_reader* r, const char* title_id)
 
 static bool is_game_category(const char* cat)
 {
-	return strcasecmp(cat, "gd") == 0 || strcasecmp(cat, "gdc") == 0 || strcasecmp(cat, "gdd") == 0;
+	/* PS5 CATEGORY_TYPE: 0 = PS5 game, 61440 = PS4 game (65536 = Media app: Apple TV, Plex, Spotify, etc.).
+	   Legacy CATEGORY: gd / gdc / gdd. */
+	return strcmp(cat, "0") == 0 || strcmp(cat, "61440") == 0 ||
+	       strcasecmp(cat, "gd") == 0 || strcasecmp(cat, "gdc") == 0 || strcasecmp(cat, "gdd") == 0;
 }
 
 bool appdb_is_game(const appdb_reader* r, const char* title_id)
