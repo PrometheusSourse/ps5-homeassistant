@@ -586,13 +586,15 @@ static int publish_games_discovery(mqtt* m, const readings* r)
 static int refresh_games(mqtt* m, const readings* r)
 {
 	static game_entry sm[GAMES_MAX];
+	static game_entry db_games[GAMES_MAX];
 	static game_entry merged[GAMES_MAX];
 	int sm_count = sources_read_games(sm, GAMES_MAX);
-	int db_count = appdb_refresh(&g_appdb);
-	if (sm_count < 0 && db_count <= 0) return 0;
+	int db_all = appdb_refresh(&g_appdb);
+	int db_count = db_all > 0 ? appdb_list_games(&g_appdb, db_games, GAMES_MAX) : 0;
+	if (sm_count < 0 && db_all <= 0) return 0;
 	int count = appdb_merge_games(sm_count > 0 ? sm : NULL, sm_count > 0 ? sm_count : 0,
-	                              db_count > 0 ? g_appdb.cached : NULL, db_count > 0 ? db_count : 0,
-	                              merged, GAMES_MAX);
+	                              db_count > 0 ? db_games : NULL, db_count > 0 ? db_count : 0,
+	                              &g_appdb, merged, GAMES_MAX);
 	if (count == g_games_count && memcmp(merged, g_games, sizeof(game_entry) * (size_t)count) == 0) return 0;
 	memcpy(g_games, merged, sizeof(merged));
 	g_games_count = count;

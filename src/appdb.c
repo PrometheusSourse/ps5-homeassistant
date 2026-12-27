@@ -45,26 +45,28 @@ static void column_text(sqlite3_stmt* q, int col, char* out, size_t cap)
 }
 
 /* Queries a deserialized copy of appinfo.db or app.db. Returns count >= 0, or -1 if schema not matched. */
-static int run_title_query(sqlite3* db, const char* sql, game_entry* out, int cap)
+static int run_title_query(sqlite3* db, const char* sql, appdb_entry* out, int cap)
 {
 	sqlite3_stmt* q = NULL;
 	if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) return -1;
 	sqlite3_bind_int(q, 1, cap);
 	int count = 0;
 	while (sqlite3_step(q) == SQLITE_ROW && count < cap) {
-		char tid[16], name[96];
+		char tid[16], name[96], cat[8];
 		column_text(q, 0, tid, sizeof(tid));
 		column_text(q, 1, name, sizeof(name));
+		column_text(q, 2, cat, sizeof(cat));
 		if (!valid_title_id(tid) || !name[0]) continue;
 		snprintf(out[count].title_id, sizeof(out[count].title_id), "%s", tid);
 		snprintf(out[count].name, sizeof(out[count].name), "%s", name);
+		snprintf(out[count].category, sizeof(out[count].category), "%s", cat);
 		count++;
 	}
 	sqlite3_finalize(q);
 	return count;
 }
 
-static int read_db_file(const char* path, game_entry* out, int cap, long long* mtime_out, long long* size_out,
+static int read_db_file(const char* path, appdb_entry* out, int cap, long long* mtime_out, long long* size_out,
                         bool check_stamp, long long prev_mtime, long long prev_size, bool* unchanged)
 {
 	*unchanged = false;
@@ -105,14 +107,19 @@ static int read_db_file(const char* path, game_entry* out, int cap, long long* m
 	}
 	if (sqlite3_deserialize(db, "main", buf, size, size,
 	                        SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY) == SQLITE_OK) {
-		/* Try PS5 appinfo.db schema first, then app.db tbl_contentinfo JSON/column variants. */
+		/* Try PS5 appinfo.db schema first (with CATEGORY join), then app.db tbl_contentinfo variants. */
 		static const char* const QUERIES[] = {
-			"SELECT titleId, val FROM tbl_appinfo WHERE key = 'TITLE' AND val IS NOT NULL AND val != '' "
-			"ORDER BY lower(val), titleId LIMIT ?1",
-			"SELECT titleId, json_extract(AppInfoJson, '$.TITLE') AS name FROM tbl_contentinfo "
+			"SELECT t.titleId, t.val, coalesce(c.val, '') FROM tbl_appinfo t "
+			"LEFT JOIN tbl_appinfo c ON c.titleId = t.titleId AND c.key = 'CATEGORY' "
+			"WHERE t.key = 'TITLE' AND t.val IS NOT NULL AND t.val != '' "
+			"ORDER BY lower(t.val), t.titleId LIMIT ?1",
+			"SELECT titleId, json_extract(AppInfoJson, '$.TITLE') AS name, "
+			"coalesce(json_extract(AppInfoJson, '$.CATEGORY'), '') FROM tbl_contentinfo "
 			"WHERE json_valid(AppInfoJson) AND json_type(AppInfoJson, '$.TITLE') = 'text' "
 			"ORDER BY lower(name), titleId LIMIT ?1",
-			"SELECT titleId, titleName FROM tbl_contentinfo "
+			"SELECT titleId, titleName, coalesce(category, '') FROM tbl_contentinfo "
+			"WHERE titleName IS NOT NULL AND titleName != '' ORDER BY lower(titleName), titleId LIMIT ?1",
+			"SELECT titleId, titleName, '' FROM tbl_contentinfo "
 			"WHERE titleName IS NOT NULL AND titleName != '' ORDER BY lower(titleName), titleId LIMIT ?1",
 		};
 		for (size_t i = 0; i < sizeof(QUERIES) / sizeof(QUERIES[0]); i++) {
@@ -135,12 +142,12 @@ int appdb_refresh(appdb_reader* r)
 		if (!paths[i]) continue;
 		long long mtime = 0, size = 0;
 		bool unchanged = false;
-		static game_entry next[GAMES_MAX];
-		int count = read_db_file(paths[i], next, GAMES_MAX, &mtime, &size, r->have_stamp, r->mtime_ns, r->size,
+		static appdb_entry next[APPDB_MAX];
+		int count = read_db_file(paths[i], next, APPDB_MAX, &mtime, &size, r->have_stamp, r->mtime_ns, r->size,
 		                         &unchanged);
 		if (unchanged) return r->cached_count;
 		if (count > 0) {
-			memcpy(r->cached, next, sizeof(game_entry) * (size_t)count);
+			memcpy(r->cached, next, sizeof(appdb_entry) * (size_t)count);
 			r->cached_count = count;
 			r->have_stamp = true;
 			r->mtime_ns = mtime;
@@ -160,6 +167,42 @@ const char* appdb_lookup_name(const appdb_reader* r, const char* title_id)
 	return NULL;
 }
 
+static bool is_game_category(const char* cat)
+{
+	return strcasecmp(cat, "gd") == 0 || strcasecmp(cat, "gdc") == 0 || strcasecmp(cat, "gdd") == 0;
+}
+
+bool appdb_is_game(const appdb_reader* r, const char* title_id)
+{
+	if (!title_id || !valid_title_id(title_id)) return false;
+	/* Only PS5 (PPSA*) and PS4 (CUSA*) retail title IDs count as games; excludes NPXS* system UI and homebrew IDs. */
+	if (strncmp(title_id, "PPSA", 4) != 0 && strncmp(title_id, "CUSA", 4) != 0) return false;
+	/* Homebrew apps commonly use fake PPSA99xxx IDs (no retail Sony title ID is in PPSA99xxx). */
+	if (strncmp(title_id, "PPSA99", 6) == 0) return false;
+	if (r) {
+		for (int i = 0; i < r->cached_count; i++) {
+			if (strcmp(r->cached[i].title_id, title_id) == 0) {
+				if (r->cached[i].category[0]) return is_game_category(r->cached[i].category);
+				break;
+			}
+		}
+	}
+	return true;
+}
+
+int appdb_list_games(const appdb_reader* r, game_entry* out, int cap)
+{
+	if (!r || !out || cap <= 0) return 0;
+	int count = 0;
+	for (int i = 0; i < r->cached_count && count < cap; i++) {
+		if (!appdb_is_game(r, r->cached[i].title_id)) continue;
+		snprintf(out[count].title_id, sizeof(out[count].title_id), "%s", r->cached[i].title_id);
+		snprintf(out[count].name, sizeof(out[count].name), "%s", r->cached[i].name);
+		count++;
+	}
+	return count;
+}
+
 static int cmp_game(const void* a, const void* b)
 {
 	const game_entry* x = (const game_entry*)a;
@@ -169,15 +212,17 @@ static int cmp_game(const void* a, const void* b)
 }
 
 int appdb_merge_games(const game_entry* base, int base_count, const game_entry* extra, int extra_count,
-                      game_entry* out, int cap)
+                      const appdb_reader* filter_db, game_entry* out, int cap)
 {
 	int count = 0;
 	for (int i = 0; i < base_count && count < cap; i++) {
 		if (!base[i].title_id[0]) continue;
+		if (filter_db && !appdb_is_game(filter_db, base[i].title_id)) continue;
 		out[count++] = base[i];
 	}
 	for (int i = 0; i < extra_count && count < cap; i++) {
 		if (!extra[i].title_id[0]) continue;
+		if (filter_db && !appdb_is_game(filter_db, extra[i].title_id)) continue;
 		bool seen = false;
 		for (int j = 0; j < count; j++) {
 			if (strcmp(out[j].title_id, extra[i].title_id) == 0) {

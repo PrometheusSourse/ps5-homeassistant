@@ -820,25 +820,36 @@ static void test_http_appdb_media(void)
 	ok("http: negative Content-Length rejected (400)",
 	   http_parse_content_length(neg_hdr, end, (size_t)(end + 4 - neg_hdr), 8192, &want) == 400);
 
-	/* F-06: appinfo.db read-only copy + merge with ShadowMount */
+	/* F-06: appinfo.db read-only copy + category filtering + merge with ShadowMount */
 	const char* appdb_file = "build/appinfo-test.db";
 	remove(appdb_file);
 	sqlite3* db = NULL;
 	sqlite3_open(appdb_file, &db);
 	sqlite3_exec(db,
 	             "CREATE TABLE tbl_appinfo(titleId TEXT, key TEXT, val TEXT);"
-	             "INSERT INTO tbl_appinfo VALUES ('PPSA01234','TITLE','Astro Bot'),"
-	             "('PPSA00001','TITLE','Official Name'),('PPSA99999','OTHER','Ignore');",
+	             "INSERT INTO tbl_appinfo VALUES "
+	             "('PPSA01234','TITLE','Astro Bot'),('PPSA01234','CATEGORY','gd'),"
+	             "('PPSA00001','TITLE','Official Name'),('PPSA00001','CATEGORY','gd'),"
+	             "('PPSA01782','TITLE','Apple TV'),('PPSA01782','CATEGORY','gde'),"
+	             "('NPXS40056','TITLE','All Apps'),('NPXS40056','CATEGORY','gda'),"
+	             "('PLDM00001','TITLE','Payload Manager'),('PLDM00001','CATEGORY','gd'),"
+	             "('PPSA99923','TITLE','FileDen'),('PPSA99923','CATEGORY','gd'),"
+	             "('PPSA88888','OTHER','Ignore');",
 	             NULL, NULL, NULL);
 	sqlite3_close(db);
 	appdb_reader ar;
 	appdb_init(&ar, appdb_file, NULL);
-	ok("appdb: reads titles from appinfo.db copy", appdb_refresh(&ar) == 2 &&
-	                                                 strcmp(appdb_lookup_name(&ar, "PPSA01234"), "Astro Bot") == 0);
-	game_entry sm[1] = { { "PPSA00001", "PPSA00001" } };
+	ok("appdb: reads all titles for name lookup", appdb_refresh(&ar) == 6 &&
+	                                                 strcmp(appdb_lookup_name(&ar, "PPSA01234"), "Astro Bot") == 0 &&
+	                                                 strcmp(appdb_lookup_name(&ar, "PPSA01782"), "Apple TV") == 0);
+	game_entry db_games[8];
+	int gn = appdb_list_games(&ar, db_games, 8);
+	ok("appdb: filters out NPXS, media (gde), homebrew IDs and PPSA99xxx",
+	   gn == 2 && strcmp(db_games[0].title_id, "PPSA01234") == 0 && strcmp(db_games[1].title_id, "PPSA00001") == 0);
+	game_entry sm[3] = { { "PPSA00001", "PPSA00001" }, { "PPSA01782", "Apple TV" }, { "PPSA99923", "FileDen" } };
 	game_entry merged[8];
-	int mn = appdb_merge_games(sm, 1, ar.cached, ar.cached_count, merged, 8);
-	ok("appdb: merges, deduplicates, prefers real name, sorts",
+	int mn = appdb_merge_games(sm, 3, db_games, gn, &ar, merged, 8);
+	ok("appdb: merges games only, deduplicates, prefers real name, sorts",
 	   mn == 2 && strcmp(merged[0].title_id, "PPSA01234") == 0 && strcmp(merged[1].name, "Official Name") == 0);
 	remove(appdb_file);
 
