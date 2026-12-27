@@ -24,7 +24,10 @@ typedef struct {
 	char username[65];
 	char password[129];
 	int interval;
+	int game_interval;          /* seconds while a game runs (0 = disabled, 2-300; default 5) */
 	bool power_actions;
+	bool protect_storage_sleep; /* refuse rest/power_off while a storage job runs (default true) */
+	int thermal_alert_c;        /* autonomous thermal alert threshold in C (0 = off, 60-100; default 82) */
 } config;
 
 /* Defaults: no host (not configured), port 1883, interval 10, no power actions. */

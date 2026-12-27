@@ -62,6 +62,26 @@ static const char* reason(int code)
 	}
 }
 
+int http_parse_content_length(const char* headers, const char* headers_end, size_t head_len, size_t cap, size_t* out_want)
+{
+	size_t want = 0;
+	for (const char* line = strstr(headers, "\r\n"); line && line < headers_end; line = strstr(line + 2, "\r\n")) {
+		if (strncasecmp(line + 2, "Content-Length:", 15) == 0) {
+			const char* val = line + 17;
+			while (val < headers_end && (*val == ' ' || *val == '\t')) val++;
+			if (val >= headers_end || *val < '0' || *val > '9') return 400;
+			errno = 0;
+			char* stop = NULL;
+			unsigned long parsed = strtoul(val, &stop, 10);
+			if (errno == ERANGE || stop == val) return 413;
+			want = (size_t)parsed;
+		}
+	}
+	if (head_len + 1 > cap || want > cap - head_len - 1) return 413;
+	*out_want = want;
+	return 0;
+}
+
 /* Reads one request: the head, then Content-Length bytes of body. 0, or the status to answer. */
 static int read_request(int fd, char* req, size_t cap, char** body)
 {
@@ -81,12 +101,10 @@ static int read_request(int fd, char* req, size_t cap, char** body)
 		end = strstr(req, "\r\n\r\n");
 	}
 	*body = end + 4;
-	size_t want = 0;
-	for (char* line = strstr(req, "\r\n"); line && line < end; line = strstr(line + 2, "\r\n")) {
-		if (strncasecmp(line + 2, "Content-Length:", 15) == 0) want = strtoul(line + 17, NULL, 10);
-	}
 	size_t head = (size_t)(*body - req);
-	if (head + want + 1 > cap) return 413;
+	size_t want = 0;
+	int cl_rc = http_parse_content_length(req, end, head, cap, &want);
+	if (cl_rc != 0) return cl_rc;
 	while (got < head + want) {
 		if (now_ms() > deadline) return 400;
 		ssize_t n = recv(fd, req + got, head + want - got, 0);
@@ -100,7 +118,7 @@ static int read_request(int fd, char* req, size_t cap, char** body)
 	return 0;
 }
 
-int http_serve(int port, int any_address, http_handler handler, volatile int* stop)
+int http_serve(int port, int any_address, http_handler handler, atomic_int* stop)
 {
 	int server = socket(AF_INET, SOCK_STREAM, 0);
 	if (server < 0) return -1;
@@ -119,7 +137,7 @@ int http_serve(int port, int any_address, http_handler handler, volatile int* st
 	static char body[16 * 1024];
 	static char head[256];
 	int failures = 0;
-	while (!*stop) {
+	while (!atomic_load(stop)) {
 		struct pollfd p = { .fd = server, .events = POLLIN, .revents = 0 };
 		if (poll(&p, 1, 1000) <= 0) continue;
 		int fd = accept(server, NULL, NULL);
@@ -184,6 +202,7 @@ int http_request(int port, const char* method, const char* path, const char* bod
 		return -3;
 	}
 	size_t got = 0;
+	int truncated = 0;
 	while (got + 1 < out_cap && now_ms() <= deadline) {
 		ssize_t n = recv(fd, out + got, out_cap - 1 - got, 0);
 		if (n <= 0) {
@@ -192,8 +211,16 @@ int http_request(int port, const char* method, const char* path, const char* bod
 		}
 		got += (size_t)n;
 	}
+	if (got + 1 >= out_cap) {
+		char extra;
+		if (recv(fd, &extra, 1, MSG_DONTWAIT) > 0) truncated = 1;
+	}
 	close(fd);
 	out[got] = 0;
+	if (truncated) {
+		out[0] = 0;
+		return -5;
+	}
 	int status = -4;
 	if (got > 12 && strncmp(out, "HTTP/", 5) == 0) status = atoi(out + 9);
 	char* sep = strstr(out, "\r\n\r\n");

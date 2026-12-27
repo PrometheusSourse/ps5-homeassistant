@@ -29,7 +29,9 @@ static bool parse_string(parser *ps, const char **text, size_t *length) {
     const char *start = ++ps->p;
     while (ps->p < ps->end && *ps->p != '"') {
         if ((unsigned char)*ps->p < 0x20) return false;
-        if (*ps->p == '\\') ps->p++;
+        if (*ps->p == '\\') {
+            if (++ps->p >= ps->end || (unsigned char)*ps->p < 0x20) return false;
+        }
         ps->p++;
     }
     if (ps->p >= ps->end) return false;

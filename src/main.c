@@ -7,6 +7,7 @@
  * in config.json, by Signal Companion through the local API on 127.0.0.1:9160. */
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <signal.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 
+#include "appdb.h"
 #include "buf.h"
 #include "chain.h"
 #include "config.h"
@@ -27,6 +29,7 @@
 #include "events.h"
 #include "http.h"
 #include "launch.h"
+#include "media.h"
 #include "mqtt.h"
 #include "notifications.h"
 #include "power.h"
@@ -129,17 +132,27 @@ static void notify_rich(const char* title, const char* body, const char* icon)
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static config g_config;
-static volatile int g_reconfigured; /* the config changed: connect again */
-static volatile int g_quit;
+static atomic_int g_reconfigured; /* the config changed: connect again */
+static atomic_int g_quit;
 static char g_state[48] = "not configured";
 static char g_error[128] = "";
 static char g_events_note[128] = ""; /* why an event source is not read, or what was skipped; "" when all is well */
 
+static void copy_sanitized(char* dst, size_t cap, const char* src)
+{
+	size_t i = 0;
+	for (; src && src[i] && i + 1 < cap; i++) {
+		unsigned char c = (unsigned char)src[i];
+		dst[i] = (c < 32 || c == '"' || c == '\\') ? ' ' : (char)c;
+	}
+	if (cap > 0) dst[i] = 0;
+}
+
 static void set_status(const char* state, const char* error)
 {
 	pthread_mutex_lock(&g_lock);
-	snprintf(g_state, sizeof(g_state), "%s", state);
-	snprintf(g_error, sizeof(g_error), "%s", error);
+	copy_sanitized(g_state, sizeof(g_state), state);
+	copy_sanitized(g_error, sizeof(g_error), error);
 	pthread_mutex_unlock(&g_lock);
 }
 
@@ -169,12 +182,14 @@ static int handle(const char* method, const char* path, const char* request_body
 		          config_save(&next, error, sizeof(error));
 		if (ok) {
 			g_config = next;
-			g_reconfigured = 1;
+			atomic_store(&g_reconfigured, 1);
 			config_public_json(&g_config, body, cap);
 		}
 		pthread_mutex_unlock(&g_lock);
 		if (!ok) {
-			snprintf(body, cap, "{\"error\":\"%s\"}", error);
+			char safe_err[128];
+			copy_sanitized(safe_err, sizeof(safe_err), error);
+			snprintf(body, cap, "{\"error\":\"%s\"}", safe_err);
 			return 400;
 		}
 		return 200;
@@ -187,7 +202,7 @@ static int handle(const char* method, const char* path, const char* request_body
 	}
 #endif
 	if (strcmp(path, "/quit") == 0 && strcmp(method, "POST") == 0) {
-		g_quit = 1;
+		atomic_store(&g_quit, 1);
 		snprintf(body, cap, "{}");
 		return 200;
 	}
@@ -198,7 +213,7 @@ static int handle(const char* method, const char* path, const char* request_body
 static void* serve_api(void* unused)
 {
 	(void)unused;
-	while (!g_quit) {
+	while (!atomic_load(&g_quit)) {
 #if defined(HA_DEV)
 		const int any_address = 1; /* development build: also on the network, for testing from a PC */
 #else
@@ -255,18 +270,51 @@ static int publish_discovery(mqtt* m, const readings* r, bool power_actions)
 	return 0;
 }
 
+static int publish_led_state(mqtt* m, const readings* r)
+{
+	static char storage[256];
+	Buf b;
+	buf_init(&b, storage, sizeof(storage));
+	discovery_led_state(r, &b);
+	if (b.truncated) return 0;
+	return publish_text(m, topic("led/state"), storage, 1);
+}
+
 static int publish_state(mqtt* m, const readings* r)
 {
-	static char storage[2048];
+	static char storage[4096];
 	Buf b;
 	buf_init(&b, storage, sizeof(storage));
 	discovery_state(r, &b);
 	if (b.truncated) return 0;
 	if (publish_text(m, topic("state"), storage, 1) != 0) return -1;
+	if (publish_led_state(m, r) != 0) return -1;
 	/* online again with every state: an "offline" that arrived late (the broker's last will for a connection
 	   that rest mode broke, or the one sent before a power action) is undone within one interval. */
 	if (publish_text(m, topic("availability"), "online", 1) != 0) return -1;
 	return publish_text(m, topic("signal"), r->signal ? "online" : "offline", 1);
+}
+
+/* Publishes the running game's icon0.png over MQTT (image entity) when the active game changes. */
+static char g_icon_published[16];
+
+static int publish_game_icon(mqtt* m, const readings* r)
+{
+	const char* tid = (r->game_running && r->game_id[0]) ? r->game_id : "";
+	if (strcmp(tid, g_icon_published) == 0) return 0;
+	snprintf(g_icon_published, sizeof(g_icon_published), "%s", tid);
+	if (!tid[0]) return mqtt_publish(m, topic("game_icon"), "", 0, 1);
+	char path[256];
+	if (!appdb_find_icon(tid, path, sizeof(path))) return mqtt_publish(m, topic("game_icon"), "", 0, 1);
+	struct stat st;
+	if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 240 * 1024) return 0;
+	FILE* f = fopen(path, "rb");
+	if (!f) return 0;
+	static unsigned char png[240 * 1024];
+	size_t n = fread(png, 1, (size_t)st.st_size, f);
+	fclose(f);
+	if (n != (size_t)st.st_size) return 0;
+	return mqtt_publish(m, topic("game_icon"), png, n, 1);
 }
 
 static long long now_ms(void)
@@ -276,25 +324,99 @@ static long long now_ms(void)
 	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* ---- live events (events.c): the cursor lives as long as the payload, across sessions ---- */
+/* ---- live events (events.c & media.c): the cursor lives as long as the payload, across sessions ---- */
 
 #define EVENTS_TICK_MS 2000
+#define MEDIA_TICK_MS 10000
 
 static event_state g_events;
 static notifications_reader g_notifications;
-static volatile int g_games_due = 1; /* read ShadowMountPlus' titles again */
+static appdb_reader g_appdb;
+static media_watcher g_media;
+static atomic_int g_games_due = 1; /* read ShadowMountPlus & app.db titles again */
+static storage_status g_last_storage;
+static char g_session_game_id[16];
+static long long g_session_start_ms;
+static int g_thermal_hits;
+static long long g_thermal_last_alert_ms;
+static bool g_thermal_active;
 
 /* The note goes into /status between JSON quotes: quotes, backslashes and control characters become spaces. */
 static void set_events_note(const char* note)
 {
 	pthread_mutex_lock(&g_lock);
-	size_t i = 0;
-	for (; note[i] && i + 1 < sizeof(g_events_note); i++) {
-		unsigned char c = (unsigned char)note[i];
-		g_events_note[i] = (c < 32 || c == '"' || c == '\\') ? ' ' : (char)c;
-	}
-	g_events_note[i] = 0;
+	copy_sanitized(g_events_note, sizeof(g_events_note), note);
 	pthread_mutex_unlock(&g_lock);
+}
+
+static void get_events_note(char* out, size_t cap)
+{
+	pthread_mutex_lock(&g_lock);
+	snprintf(out, cap, "%s", g_events_note);
+	pthread_mutex_unlock(&g_lock);
+}
+
+/* Autonomous thermal watchdog: protects the console even when MQTT/Home Assistant is unreachable. */
+static void update_thermal_watchdog(readings* r, const config* c)
+{
+	if (c->thermal_alert_c <= 0 || !r->temperature.have) {
+		g_thermal_hits = 0;
+		g_thermal_active = false;
+		r->thermal_alert = false;
+		return;
+	}
+	if (r->temperature.value >= c->thermal_alert_c) {
+		g_thermal_hits++;
+		if (g_thermal_hits >= 3) {
+			g_thermal_active = true;
+			long long now = now_ms();
+			if (g_thermal_last_alert_ms == 0 || now - g_thermal_last_alert_ms >= 5LL * 60 * 1000) {
+				g_thermal_last_alert_ms = now;
+				char answer[256], msg[128];
+				snprintf(msg, sizeof(msg), "Thermal warning: PS5 at %.0f C (limit %d C)", r->temperature.value, c->thermal_alert_c);
+				http_request(SIGNAL_PORT, "POST", "/beep", "{\"pattern\":[{\"tone\":2,\"pause_ms\":200},{\"tone\":2}]}",
+				             answer, sizeof(answer), 1000);
+				http_request(SIGNAL_PORT, "POST", "/led",
+				             "{\"pattern\":[{\"color\":\"orange\",\"ms\":300},{\"color\":\"off\",\"ms\":300}],\"repeat\":4}",
+				             answer, sizeof(answer), 1000);
+				notify_rich("PS5 Thermal Alert", msg, access(ICON_PATH, R_OK) == 0 ? ICON_URL : NULL);
+			}
+		}
+	} else {
+		g_thermal_hits = 0;
+		if (r->temperature.value <= c->thermal_alert_c - 3) g_thermal_active = false;
+	}
+	r->thermal_alert = g_thermal_active;
+}
+
+/* Fills local derived fields on readings: app.db fallback game name, session timer, storage progress, events note, thermal alert. */
+static void enrich_readings(readings* r, const config* c)
+{
+	if (r->game_running && r->game_id[0]) {
+		if (!r->game_name[0]) {
+			const char* name = appdb_lookup_name(&g_appdb, r->game_id);
+			if (name) snprintf(r->game_name, sizeof(r->game_name), "%s", name);
+		}
+		if (strcmp(r->game_id, g_session_game_id) != 0) {
+			snprintf(g_session_game_id, sizeof(g_session_game_id), "%s", r->game_id);
+			g_session_start_ms = now_ms();
+		}
+		r->game_session.have = true;
+		r->game_session.value = (double)(now_ms() - g_session_start_ms) / 1000.0;
+	} else {
+		g_session_game_id[0] = 0;
+		g_session_start_ms = 0;
+		r->game_session.have = false;
+	}
+	r->storage_active = g_last_storage.have && g_last_storage.active;
+	if (r->storage_active && g_last_storage.have_progress) {
+		r->storage_progress.have = true;
+		r->storage_progress.value = g_last_storage.progress_percent;
+	} else {
+		r->storage_progress.have = false;
+	}
+	get_events_note(r->events_status, sizeof(r->events_status));
+	update_thermal_watchdog(r, c);
 }
 
 static int publish_events(mqtt* m, const console_event* events, int count)
@@ -327,8 +449,16 @@ static int check_events(mqtt* m)
 	}
 	storage_status storage;
 	sources_read_storage(&storage);
+	g_last_storage = storage;
 	int n = events_from_storage(&g_events, &storage, events, NOTIFICATIONS_MAX_ROWS);
-	if (n > 0) g_games_due = 1; /* a copy, move or delete can change the list of titles */
+	if (n > 0) atomic_store(&g_games_due, 1); /* a copy, move or delete can change the list of titles */
+	return publish_events(m, events, n);
+}
+
+static int check_media(mqtt* m)
+{
+	console_event events[2];
+	int n = media_poll(&g_media, events, 2);
 	return publish_events(m, events, n);
 }
 
@@ -359,18 +489,26 @@ static bool load_chain(void)
 	char path[160], dir[128];
 	struct stat st;
 	long long mtime = -2;
-	if (chain_locate(path, sizeof(path), dir, sizeof(dir)) && stat(path, &st) == 0)
+	bool from_list = chain_locate(path, sizeof(path), dir, sizeof(dir)) && stat(path, &st) == 0;
+	if (from_list) {
 		mtime = (long long)st.st_mtime * 1000000000LL + st.st_mtim.tv_nsec + (long long)st.st_size;
+	} else if (stat("/data/pldmgr/payloads/local", &st) == 0) {
+		mtime = (long long)st.st_mtime * 1000000000LL + st.st_mtim.tv_nsec + 1LL;
+	}
 	if (mtime == g_chain_mtime) return false;
 	g_chain_mtime = mtime;
 	static chain_payload next[CHAIN_MAX];
 	int count = 0;
-	FILE* f = mtime >= 0 ? fopen(path, "r") : NULL;
-	if (f) {
-		static char text[16 * 1024];
-		size_t n = fread(text, 1, sizeof(text), f);
-		fclose(f);
-		count = chain_parse(text, n, dir, next, CHAIN_MAX);
+	if (from_list) {
+		FILE* f = fopen(path, "r");
+		if (f) {
+			static char text[16 * 1024];
+			size_t n = fread(text, 1, sizeof(text), f);
+			fclose(f);
+			count = chain_parse(text, n, dir, next, CHAIN_MAX);
+		}
+	} else if (mtime >= 0) {
+		count = chain_scan_pldmgr("/data/pldmgr/payloads", next, CHAIN_MAX);
 	}
 	bool changed = count != g_chain_count;
 	for (int i = 0; !changed && i < count; i++) changed = strcmp(next[i].object, g_chain[i].object) != 0;
@@ -443,15 +581,20 @@ static int publish_games_discovery(mqtt* m, const readings* r)
 	return publish_text(m, t, storage, 1);
 }
 
-/* ShadowMountPlus' titles, every GAMES_REFRESH_MS and after a storage job; the select is sent again when the list
-   changed. A ShadowMountPlus that does not answer keeps the last list. */
+/* ShadowMountPlus' titles merged with app.db titles, every GAMES_REFRESH_MS and after a storage job; the select is
+   sent again when the list changed. Works even when ShadowMountPlus does not answer (using app.db alone). */
 static int refresh_games(mqtt* m, const readings* r)
 {
-	static game_entry next[GAMES_MAX];
-	int count = sources_read_games(next, GAMES_MAX);
-	if (count < 0) return 0;
-	if (count == g_games_count && memcmp(next, g_games, sizeof(game_entry) * (size_t)count) == 0) return 0;
-	memcpy(g_games, next, sizeof(next));
+	static game_entry sm[GAMES_MAX];
+	static game_entry merged[GAMES_MAX];
+	int sm_count = sources_read_games(sm, GAMES_MAX);
+	int db_count = appdb_refresh(&g_appdb);
+	if (sm_count < 0 && db_count <= 0) return 0;
+	int count = appdb_merge_games(sm_count > 0 ? sm : NULL, sm_count > 0 ? sm_count : 0,
+	                              db_count > 0 ? g_appdb.cached : NULL, db_count > 0 ? db_count : 0,
+	                              merged, GAMES_MAX);
+	if (count == g_games_count && memcmp(merged, g_games, sizeof(game_entry) * (size_t)count) == 0) return 0;
+	memcpy(g_games, merged, sizeof(merged));
 	g_games_count = count;
 	return publish_games_discovery(m, r);
 }
@@ -530,18 +673,39 @@ static void start_game(void)
 	tell(text);
 }
 
-/* Rest mode or power off, when allowed: beeps, says so on the TV, marks the device offline (the session will not
-   say goodbye from rest mode), then asks the system. */
+/* Rest mode, power off or close game, when allowed: beeps, says so on the TV, marks the device offline
+   (for rest/power off), then asks the system. */
 static void power_action(const command* c, mqtt* m, const config* conf)
 {
 	static long long last;
 	const char* reason;
 	const bool rest = c->kind == COMMAND_REST;
+	const bool close_game = c->kind == COMMAND_CLOSE_GAME;
 	if (!power_allowed(conf->power_actions, last, now_ms(), &reason)) {
-		printf("ps5-homeassistant: %s refused: %s\n", rest ? "rest mode" : "power off", reason);
+		printf("ps5-homeassistant: power action refused: %s\n", reason);
+		return;
+	}
+	if (!close_game && conf->protect_storage_sleep && g_last_storage.have && g_last_storage.active) {
+		printf("ps5-homeassistant: %s refused: storage job active\n", rest ? "rest mode" : "power off");
+		tell("Storage job active: power action postponed");
 		return;
 	}
 	last = now_ms();
+	if (close_game) {
+		char error[128];
+		if (!game_runs()) {
+			tell("No game is running");
+			return;
+		}
+		if (launch_close_game(error, sizeof(error)) != 0) {
+			char text[160];
+			snprintf(text, sizeof(text), "Close game failed: %s", error);
+			tell(text);
+		} else {
+			tell("Closing running game");
+		}
+		return;
+	}
 	/* A beep first, as for a notification, so it is heard even with the TV off (when ps5-signal runs). */
 	char answer[256];
 	http_request(SIGNAL_PORT, "POST", "/beep", "{\"pattern\":[{\"tone\":1}]}", answer, sizeof(answer), 1000);
@@ -561,6 +725,7 @@ static void power_action(const command* c, mqtt* m, const config* conf)
 typedef struct {
 	mqtt* m;
 	const config* conf;
+	readings* latest;
 } session_context;
 
 /* Carries out a command. Notifications at most one per 2 seconds; ps5-signal limits the rest itself. */
@@ -593,11 +758,63 @@ static void run(const command* c, const session_context* s)
 			discovery_colour_levels(c->colour, &b, &w, &a);
 			snprintf(body, sizeof(body), "{\"blue\":%d,\"white\":%d,\"amber\":%d}", b, w, a);
 		}
+		http_request(SIGNAL_PORT, "POST", "/temperature", "{\"enabled\":false}", answer, sizeof(answer), 1000);
 		http_request(SIGNAL_PORT, "POST", "/color", body, answer, sizeof(answer), 1000);
+		if (s->latest && http_request(SIGNAL_PORT, "GET", "/status", NULL, answer, sizeof(answer), 1000) == 200) {
+			sources_parse_signal_status(answer, strlen(answer), s->latest);
+			publish_led_state(s->m, s->latest);
+		}
+		break;
+	}
+	case COMMAND_LED: {
+		char body[96];
+		if (!c->flag) {
+			http_request(SIGNAL_PORT, "POST", "/temperature", "{\"enabled\":false}", answer, sizeof(answer), 1000);
+			http_request(SIGNAL_PORT, "POST", "/color", "{\"blue\":0,\"white\":0,\"amber\":0}", answer, sizeof(answer), 1000);
+		} else if (c->led_effect == LED_EFFECT_TEMPERATURE) {
+			http_request(SIGNAL_PORT, "POST", "/temperature", "{\"enabled\":true}", answer, sizeof(answer), 1000);
+		} else if (c->led_effect == LED_EFFECT_BLINK) {
+			http_request(SIGNAL_PORT, "POST", "/temperature", "{\"enabled\":false}", answer, sizeof(answer), 1000);
+			http_request(SIGNAL_PORT, "POST", "/led",
+			             "{\"pattern\":[{\"color\":\"orange\",\"ms\":400},{\"color\":\"off\",\"ms\":400}],\"repeat\":3}",
+			             answer, sizeof(answer), 1000);
+		} else if (c->led_effect == LED_EFFECT_SYSTEM) {
+			http_request(SIGNAL_PORT, "POST", "/temperature", "{\"enabled\":false}", answer, sizeof(answer), 1000);
+			http_request(SIGNAL_PORT, "POST", "/color", "{\"system\":true}", answer, sizeof(answer), 1000);
+		} else if (c->led_has_color) {
+			http_request(SIGNAL_PORT, "POST", "/temperature", "{\"enabled\":false}", answer, sizeof(answer), 1000);
+			snprintf(body, sizeof(body), "{\"blue\":%d,\"white\":%d,\"amber\":%d}", c->blue, c->white, c->amber);
+			http_request(SIGNAL_PORT, "POST", "/color", body, answer, sizeof(answer), 1000);
+		}
+		if (s->latest && http_request(SIGNAL_PORT, "GET", "/status", NULL, answer, sizeof(answer), 1000) == 200) {
+			sources_parse_signal_status(answer, strlen(answer), s->latest);
+			publish_led_state(s->m, s->latest);
+		}
+		break;
+	}
+	case COMMAND_TEMP_LED: {
+		char body[48];
+		snprintf(body, sizeof(body), "{\"enabled\":%s}", c->flag ? "true" : "false");
+		http_request(SIGNAL_PORT, "POST", "/temperature", body, answer, sizeof(answer), 1000);
+		if (s->latest && http_request(SIGNAL_PORT, "GET", "/status", NULL, answer, sizeof(answer), 1000) == 200) {
+			sources_parse_signal_status(answer, strlen(answer), s->latest);
+			publish_state(s->m, s->latest);
+		}
+		break;
+	}
+	case COMMAND_BEEPER_VOLUME: {
+		char body[48];
+		snprintf(body, sizeof(body), "{\"volume\":%d}", c->volume);
+		http_request(SIGNAL_PORT, "POST", "/beeper", body, answer, sizeof(answer), 1000);
+		if (s->latest && http_request(SIGNAL_PORT, "GET", "/status", NULL, answer, sizeof(answer), 1000) == 200) {
+			sources_parse_signal_status(answer, strlen(answer), s->latest);
+			publish_state(s->m, s->latest);
+		}
 		break;
 	}
 	case COMMAND_REST:
 	case COMMAND_POWER_OFF:
+	case COMMAND_CLOSE_GAME:
 		power_action(c, s->m, s->conf);
 		break;
 	case COMMAND_START_PAYLOAD:
@@ -614,13 +831,13 @@ static void run(const command* c, const session_context* s)
 	}
 }
 
-static volatile int g_rediscover; /* Home Assistant came back: send discovery again */
+static atomic_int g_rediscover; /* Home Assistant came back: send discovery again */
 
 static void on_message(const char* t, size_t t_len, const unsigned char* payload, size_t len, void* context)
 {
 	static const char status[] = DISCOVERY_PREFIX "/status";
 	if (t_len == sizeof(status) - 1 && memcmp(t, status, t_len) == 0) {
-		if (len == 6 && memcmp(payload, "online", 6) == 0) g_rediscover = 1;
+		if (len == 6 && memcmp(payload, "online", 6) == 0) atomic_store(&g_rediscover, 1);
 		return;
 	}
 	command c = discovery_command(g_id, t, t_len, payload, len);
@@ -643,18 +860,21 @@ static int session(const config* c)
 		                                            : "the broker does not answer");
 		return -1;
 	}
+	appdb_refresh(&g_appdb);
 	readings r;
 	sources_read(&r);
+	enrich_readings(&r, c);
 	if (reading_events(&m, &r) != 0) {
 		mqtt_close(&m);
 		set_status("disconnected", "the connection dropped");
 		return -1;
 	}
-	session_context context = { &m, c };
+	session_context context = { &m, c, &r };
+	g_icon_published[0] = 0; /* republish cover art on fresh session */
 	load_chain();
 	if (publish_all_discovery(&m, &r, c->power_actions) != 0 || publish_text(&m, will, "online", 1) != 0 ||
 	    mqtt_subscribe(&m, topic("command/#")) != 0 || mqtt_subscribe(&m, DISCOVERY_PREFIX "/status") != 0 ||
-	    publish_state(&m, &r) != 0 || publish_chain_state(&m) != 0) {
+	    publish_state(&m, &r) != 0 || publish_chain_state(&m) != 0 || publish_game_icon(&m, &r) != 0) {
 		mqtt_close(&m);
 		set_status("disconnected", "the connection dropped");
 		return -1;
@@ -666,36 +886,42 @@ static int session(const config* c)
 		greeted = 1;
 		notify("ps5-homeassistant: connected to Home Assistant");
 	}
-	long long next = now_ms() + (long long)c->interval * 1000;
+	int poll_s = (r.game_running && c->game_interval > 0) ? c->game_interval : c->interval;
+	long long next = now_ms() + (long long)poll_s * 1000;
 	long long next_events = now_ms();
+	long long next_media = now_ms();
 	long long next_games = now_ms();
 	time_t wall = time(NULL);
 	for (;;) {
-		if (g_quit || g_reconfigured) break;
+		if (atomic_load(&g_quit) || atomic_load(&g_reconfigured)) break;
 		/* A jump of the wall clock: the console slept, and rest mode closed the socket without telling. */
 		time_t now = time(NULL);
 		if (now - wall > 5) break;
 		wall = now;
 		if (mqtt_poll(&m, 500, on_message, &context) != 0) break;
-		if (g_rediscover) {
-			g_rediscover = 0;
+		if (atomic_exchange(&g_rediscover, 0)) {
 			if (publish_all_discovery(&m, &r, c->power_actions) != 0) break;
 		}
 		if (now_ms() >= next) {
 			sources_read(&r);
-			if (publish_state(&m, &r) != 0 || reading_events(&m, &r) != 0) break;
+			enrich_readings(&r, c);
+			if (publish_state(&m, &r) != 0 || reading_events(&m, &r) != 0 || publish_game_icon(&m, &r) != 0) break;
 			if (load_chain() && publish_chain_discovery(&m, &r) != 0) break;
 			if (publish_chain_state(&m) != 0) break;
-			next = now_ms() + (long long)c->interval * 1000;
+			poll_s = (r.game_running && c->game_interval > 0) ? c->game_interval : c->interval;
+			next = now_ms() + (long long)poll_s * 1000;
 		}
-		if (g_games_due || now_ms() >= next_games) {
-			g_games_due = 0;
+		if (atomic_exchange(&g_games_due, 0) || now_ms() >= next_games) {
 			if (refresh_games(&m, &r) != 0) break;
 			next_games = now_ms() + GAMES_REFRESH_MS;
 		}
 		if (now_ms() >= next_events) {
 			if (check_events(&m) != 0) break;
 			next_events = now_ms() + EVENTS_TICK_MS;
+		}
+		if (now_ms() >= next_media) {
+			if (check_media(&m) != 0) break;
+			next_media = now_ms() + MEDIA_TICK_MS;
 		}
 	}
 	/* A clean goodbye: the will only fires when the connection is lost. */
@@ -717,6 +943,8 @@ int main(void)
 	console_id();
 	events_init(&g_events);
 	notifications_init(&g_notifications, NOTIFICATIONS_PATH);
+	appdb_init(&g_appdb, APPINFO_DB_PATH, APP_DB_PATH);
+	media_init(&g_media, MEDIA_PHOTO_DIR, MEDIA_VIDEO_DIR);
 	char error[128];
 	if (!config_load(&g_config, error, sizeof(error))) {
 		set_status("not configured", error);
@@ -725,13 +953,21 @@ int main(void)
 	pthread_t api;
 	pthread_create(&api, NULL, serve_api, NULL);
 	int backoff = 1;
-	while (!g_quit) {
+	long long next_offline_watchdog = 0;
+	while (!atomic_load(&g_quit)) {
 		pthread_mutex_lock(&g_lock);
 		config c = g_config;
-		g_reconfigured = 0;
+		atomic_store(&g_reconfigured, 0);
 		pthread_mutex_unlock(&g_lock);
 		if (!config_ready(&c)) {
 			set_status("not configured", "");
+			/* Run the autonomous thermal watchdog even without MQTT configured. */
+			if (c.thermal_alert_c > 0 && now_ms() >= next_offline_watchdog) {
+				readings r;
+				sources_read(&r);
+				update_thermal_watchdog(&r, &c);
+				next_offline_watchdog = now_ms() + 10000;
+			}
 			sleep(1);
 			continue;
 		}
@@ -739,8 +975,16 @@ int main(void)
 			backoff = 1;
 			continue;
 		}
-		/* Wait before the next try, but not past a new config. */
-		for (int i = 0; i < backoff && !g_quit && !g_reconfigured; i++) sleep(1);
+		/* Wait before the next try, keeping the thermal watchdog alive while offline. */
+		for (int i = 0; i < backoff && !atomic_load(&g_quit) && !atomic_load(&g_reconfigured); i++) {
+			if (c.thermal_alert_c > 0 && now_ms() >= next_offline_watchdog) {
+				readings r;
+				sources_read(&r);
+				update_thermal_watchdog(&r, &c);
+				next_offline_watchdog = now_ms() + 10000;
+			}
+			sleep(1);
+		}
 		if (backoff < 60) backoff *= 2;
 	}
 	pthread_join(api, NULL);

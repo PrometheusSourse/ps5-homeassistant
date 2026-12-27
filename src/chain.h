@@ -32,8 +32,17 @@ void chain_key(const char* file, char* key, size_t cap);
 /* 1 when one of the process names belongs to the payload, 0 when none does, -1 when there are no names (unknown). */
 int chain_running(const chain_payload* p, const char (*processes)[20], int count);
 
-/* The autoload.txt ps5-autoloader uses, in its order: /mnt/usb0..7 first, then /data. Its folder goes to dir.
+/* The autoload.txt ps5-autoloader or pldmgr uses, in order: /mnt/usb0..7/ps5_autoloader,
+   /data/ps5_autoloader, /data/pldmgr/autoload.txt, /data/pldmgr/favorites.txt. Its folder goes to dir.
    False when there is none. */
 bool chain_locate(char* path, size_t path_cap, char* dir, size_t dir_cap);
+
+/* Resolves a pldmgr slot key ("local/<name>" or "repo/<id>@<hash>") inside base_dir (e.g. "/data/pldmgr/payloads")
+ * to its ELF path and display filename. Returns true if an ELF file is found in the slot directory. */
+bool chain_resolve_pldmgr_slot(const char* base_dir, const char* slot_key, char* path_out, size_t path_cap,
+                               char* file_out, size_t file_cap);
+
+/* Enumerates installed pldmgr local/repo payloads under base_dir when no autoload.txt exists. */
+int chain_scan_pldmgr(const char* base_dir, chain_payload* out, int cap);
 
 #endif

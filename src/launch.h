@@ -18,4 +18,8 @@ int launch_payload(const char* path, char* error, size_t error_size);
    the game runs after all. */
 int launch_title(const char* title_id, int* code, char* error, size_t error_size);
 
+/* Closes the currently running big application (game) via sceSystemServiceGetAppIdOfRunningBigApp +
+   sceSystemServiceKillApp, as websrv does. Returns 0 on success, or -1 with error message. */
+int launch_close_game(char* error, size_t error_size);
+
 #endif

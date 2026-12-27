@@ -9,12 +9,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MQTT_MAX_PACKET (64 * 1024)
+#define MQTT_MAX_PACKET (256 * 1024)
 
 typedef struct {
 	int fd;
 	uint16_t next_id;
 	long long last_sent_ms;
+	long long last_rx_ms;
+	long long ping_sent_ms;
 	int keepalive_s;
 	unsigned char rx[MQTT_MAX_PACKET];
 	size_t rx_len;

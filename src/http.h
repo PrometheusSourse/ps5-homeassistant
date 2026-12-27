@@ -2,6 +2,7 @@
 #ifndef HTTP_H
 #define HTTP_H
 
+#include <stdatomic.h>
 #include <stddef.h>
 
 /* Fills body (NUL-terminated) and returns the HTTP status. request_body is NUL-terminated, "" when there is none. */
@@ -10,7 +11,10 @@ typedef int (*http_handler)(const char* method, const char* path, const char* re
 /* Serves on 127.0.0.1:port (any address: also the network, for the development build) until *stop is set
    (checked between requests and once a second). Returns 0 then, or -1 when the socket can't be opened or becomes
    unusable (rest mode), so the caller can open it again. */
-int http_serve(int port, int any_address, http_handler handler, volatile int* stop);
+int http_serve(int port, int any_address, http_handler handler, atomic_int* stop);
+
+/* Parses Content-Length safely and checks capacity without integer overflow (pure helper, host-tested). */
+int http_parse_content_length(const char* headers, const char* headers_end, size_t head_len, size_t cap, size_t* out_want);
 
 /* Sends a request to http://127.0.0.1:port/path (body may be NULL) and stores the response body in out.
    Returns the HTTP status, or a negative value when the service does not answer. */

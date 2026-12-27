@@ -13,6 +13,9 @@ void config_defaults(config* out)
 	memset(out, 0, sizeof(*out));
 	out->port = 1883;
 	out->interval = 10;
+	out->game_interval = 5;
+	out->protect_storage_sleep = true;
+	out->thermal_alert_c = 82;
 }
 
 bool config_ready(const config* c)
@@ -85,9 +88,23 @@ bool config_parse(const char* text, size_t length, config* out, char* error, siz
 			return fail(error, error_size, "interval: 5-300 seconds");
 		c.interval = (int)n->number;
 	}
+	if ((n = json_member(&doc, root, "game_interval")) != NULL) {
+		if (n->type != JSON_NUMBER || (n->number != 0 && (n->number < 2 || n->number > 300)))
+			return fail(error, error_size, "game_interval: 0 (off) or 2-300 seconds");
+		c.game_interval = (int)n->number;
+	}
 	if ((n = json_member(&doc, root, "power_actions")) != NULL) {
 		if (n->type != JSON_BOOL) return fail(error, error_size, "power_actions: true or false");
 		c.power_actions = n->number != 0;
+	}
+	if ((n = json_member(&doc, root, "protect_storage_sleep")) != NULL) {
+		if (n->type != JSON_BOOL) return fail(error, error_size, "protect_storage_sleep: true or false");
+		c.protect_storage_sleep = n->number != 0;
+	}
+	if ((n = json_member(&doc, root, "thermal_alert_c")) != NULL) {
+		if (n->type != JSON_NUMBER || (n->number != 0 && (n->number < 60 || n->number > 100)))
+			return fail(error, error_size, "thermal_alert_c: 0 (off) or 60-100 C");
+		c.thermal_alert_c = (int)n->number;
 	}
 	*out = c;
 	return true;
@@ -136,8 +153,10 @@ bool config_save(const config* c, char* error, size_t error_size)
 	if (f == NULL) return fail(error, error_size, "config.json can't be written");
 	int written = fprintf(f,
 	                      "{\n  \"host\": %s,\n  \"port\": %d,\n  \"username\": %s,\n  \"password\": %s,\n  \"interval\": %d,\n"
-	                      "  \"power_actions\": %s\n}\n",
-	                      host, c->port, user, pass, c->interval, c->power_actions ? "true" : "false");
+	                      "  \"game_interval\": %d,\n  \"power_actions\": %s,\n  \"protect_storage_sleep\": %s,\n"
+	                      "  \"thermal_alert_c\": %d\n}\n",
+	                      host, c->port, user, pass, c->interval, c->game_interval, c->power_actions ? "true" : "false",
+	                      c->protect_storage_sleep ? "true" : "false", c->thermal_alert_c);
 	int closed = fclose(f);
 	if (written < 0 || closed != 0 || rename(temporary, CONFIG_PATH) != 0) {
 		unlink(temporary);
@@ -152,6 +171,9 @@ void config_public_json(const config* c, char* out, size_t cap)
 	char host[300], user[150];
 	json_string(host, sizeof(host), c->host);
 	json_string(user, sizeof(user), c->username);
-	snprintf(out, cap, "{\"host\":%s,\"port\":%d,\"username\":%s,\"password_set\":%s,\"interval\":%d,\"power_actions\":%s}",
-	         host, c->port, user, c->password[0] ? "true" : "false", c->interval, c->power_actions ? "true" : "false");
+	snprintf(out, cap,
+	         "{\"host\":%s,\"port\":%d,\"username\":%s,\"password_set\":%s,\"interval\":%d,"
+	         "\"game_interval\":%d,\"power_actions\":%s,\"protect_storage_sleep\":%s,\"thermal_alert_c\":%d}",
+	         host, c->port, user, c->password[0] ? "true" : "false", c->interval, c->game_interval,
+	         c->power_actions ? "true" : "false", c->protect_storage_sleep ? "true" : "false", c->thermal_alert_c);
 }

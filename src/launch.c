@@ -113,3 +113,36 @@ int launch_title(const char* title_id, int* code, char* error, size_t error_size
 	}
 	return 0;
 }
+
+typedef int (*get_big_app_fn)(void);
+typedef int (*kill_app_fn)(int app_id, int how, int reason, int core_dump);
+
+int launch_close_game(char* error, size_t error_size)
+{
+	static get_big_app_fn get_big_app;
+	static kill_app_fn kill_app;
+	static int tried;
+	if (!tried) {
+		tried = 1;
+		void* system = dlopen("libSceSystemService.sprx", RTLD_LAZY);
+		if (system) {
+			get_big_app = (get_big_app_fn)dlsym(system, "sceSystemServiceGetAppIdOfRunningBigApp");
+			kill_app = (kill_app_fn)dlsym(system, "sceSystemServiceKillApp");
+		}
+	}
+	if (!get_big_app || !kill_app) {
+		snprintf(error, error_size, "this firmware does not offer closing a game");
+		return -1;
+	}
+	int app_id = get_big_app();
+	if (app_id <= 0) {
+		snprintf(error, error_size, "no game is running");
+		return -1;
+	}
+	int rc = kill_app(app_id, -1, 0, 0);
+	if (rc != 0) {
+		snprintf(error, error_size, "could not close game (0x%08x)", (unsigned)rc);
+		return -1;
+	}
+	return 0;
+}

@@ -221,6 +221,8 @@ int mqtt_connect(mqtt* m, const char* host, int port, const mqtt_options* option
 	m->rx_len = 0;
 	m->next_id = 1;
 	m->keepalive_s = options->keepalive_s;
+	m->last_rx_ms = now_ms();
+	m->ping_sent_ms = 0;
 	if (m->fd < 0) return -1;
 	size_t n = mqtt_build_connect(g_tx, sizeof(g_tx), options);
 	if (n == 0 || send_all(m, g_tx, n) != 0) {
@@ -276,10 +278,15 @@ int mqtt_subscribe(mqtt* m, const char* filter)
 int mqtt_poll(mqtt* m, int timeout_ms, mqtt_message_fn on_message, void* context)
 {
 	if (m->fd < 0) return -1;
-	/* Keepalive: a PINGREQ when half the interval passed without sending. */
-	if (now_ms() - m->last_sent_ms > (long long)m->keepalive_s * 500) {
+	long long now = now_ms();
+	/* Detect silent half-open drops: if PINGREQ went unanswered for a full keepalive window, fail. */
+	if (m->ping_sent_ms != 0 && now - m->ping_sent_ms > (long long)m->keepalive_s * 1000) return -1;
+	/* Keepalive: a PINGREQ when half the interval passed without sending or receiving. */
+	if (m->ping_sent_ms == 0 && (now - m->last_sent_ms > (long long)m->keepalive_s * 500 ||
+	                             now - m->last_rx_ms > (long long)m->keepalive_s * 750)) {
 		size_t n = mqtt_build_pingreq(g_tx, sizeof(g_tx));
 		if (send_all(m, g_tx, n) != 0) return -1;
+		m->ping_sent_ms = now_ms();
 	}
 	struct pollfd p = { .fd = m->fd, .events = POLLIN, .revents = 0 };
 	int ready = poll(&p, 1, timeout_ms);
@@ -290,12 +297,14 @@ int mqtt_poll(mqtt* m, int timeout_ms, mqtt_message_fn on_message, void* context
 	ssize_t got = recv(m->fd, m->rx + m->rx_len, sizeof(m->rx) - m->rx_len, 0);
 	if (got <= 0) return (got < 0 && (errno == EINTR || errno == EAGAIN)) ? 0 : -1;
 	m->rx_len += (size_t)got;
+	m->last_rx_ms = now_ms();
 	for (;;) {
 		int type;
 		size_t offset, len;
 		long total = mqtt_parse_packet(m->rx, m->rx_len, &type, &offset, &len);
 		if (total < 0) return -1;
 		if (total == 0) break;
+		if (type == PINGRESP) m->ping_sent_ms = 0;
 		if (type == PUBLISH && len >= 2) {
 			const unsigned char* body = m->rx + offset;
 			size_t topic_len = ((size_t)body[0] << 8) | body[1];

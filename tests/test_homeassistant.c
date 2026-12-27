@@ -5,18 +5,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/appdb.h"
 #include "../src/buf.h"
 #include "../src/chain.h"
 #include "../src/config.h"
 #include "../src/discovery.h"
 #include "../src/events.h"
+#include "../src/http.h"
 #include "../src/json.h"
+#include "../src/media.h"
 #include "../src/mqtt.h"
 #include "../src/notifications.h"
 #include "../src/power.h"
 #include "../src/sources.h"
 #include "../third_party/sqlite/sqlite3.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_failures;
@@ -100,16 +104,31 @@ static const char METRICS[] =
 	"ps5_soc_clock_hertz{domain=\"19\",name=\"\"} 400000000\n"
 	"ps5_soc_clock_hertz{domain=\"20\",name=\"gpu\"} 2150000000\n"
 	"ps5_fps 59.9\n"
+	"ps5_fps_min 54.2\n"
+	"ps5_frametime_ms 16.69\n"
 	"ps5_uptime_seconds 3600\n"
+	"ps5_power_operating_seconds_total 360000\n"
+	"ps5_power_cycles_total 420\n"
+	"ps5_direct_memory_largest_free_bytes 5000000000\n"
+	"ps5_memory_wired_bytes{vm=\"0\"} 2500000000\n"
+	"ps5_usb_power_on 1\n"
+	"ps5_disc_drive_power_on 0\n"
+	"ps5_netctl_info{device=\"wifi\",ssid=\"HomeWiFi\",link=\"1\"} 1\n"
+	"ps5_wifi_rssi_percent 84\n"
+	"ps5_active_user_info{user_id=\"0x10000000\",name=\"PlayerOne\"} 1\n"
+	"ps5_exporter_collector_success{collector=\"temperatures\"} 1\n"
+	"ps5_exporter_collector_success{collector=\"fps\"} 0\n"
+	"ps5_filesystem_avail_bytes{mountpoint=\"/mnt/ext0\",fstype=\"ufs\"} 900000000000\n"
 	"ps5_filesystem_avail_bytes{mountpoint=\"/mnt/usb0\",fstype=\"exfatfs\"} 439337484288\n"
+	"ps5_filesystem_avail_bytes{mountpoint=\"/mnt/usb1\",fstype=\"exfatfs\"} 120000000000\n"
 	"ps5_filesystem_avail_bytes{mountpoint=\"/user\",fstype=\"ufs\"} 179000000000\n"
 	"ps5_game_running 1\n"
 	"ps5_game_info{title_id=\"PPSA00001\"} 1\n"
-	"ps5_info{model=\"CFI-7121\",firmware=\"13.60\",system_version=\"13.590.001\"} 1\n"
-	"ps5_exporter_build_info{version=\"0.3.0\"} 1\n"
+	"ps5_info{model=\"CFI-7121\",firmware=\"14.42\",system_version=\"14.420.001\"} 1\n"
+	"ps5_exporter_build_info{version=\"0.3.2+1442\"} 1\n"
 	"ps5_network_info{device=\"lo0\",address=\"127.0.0.1\",mac=\"\",mtu=\"16384\"} 1\n"
 	"ps5_network_info{device=\"eth0\",address=\"192.168.68.125\",mac=\"c0:15:1b:cf:c3:91\",mtu=\"1500\"} 1\n"
-	"ps5_shadowmount_game_info{title_id=\"PPSA00002\",name=\"Other\",platform=\"ps5\",source_type=\"image\"} 1\n"
+	"ps5_shadowmount_game_info{title_id=\"PPSA00002\",name=\"Ends\\\\\",platform=\"ps5\",source_type=\"image\"} 1\n"
 	"ps5_shadowmount_game_info{title_id=\"PPSA00001\",name=\"A \\\"quoted\\\" game\",platform=\"ps5\",source_type=\"folder\"} 1\n";
 
 static void test_sources(void)
@@ -118,19 +137,50 @@ static void test_sources(void)
 	memset(&r, 0, sizeof(r));
 	sources_parse_metrics(METRICS, strlen(METRICS), &r);
 	ok("metrics: hottest temperature", r.temperature.have && r.temperature.value == 63);
+	ok("metrics: split CPU and SoC temperatures", r.cpu_temperature.have && r.cpu_temperature.value == 51 &&
+	                                                  r.soc_temperature.have && r.soc_temperature.value == 63);
 	ok("metrics: total power", r.power.have && r.power.value > 220.4 && r.power.value < 220.5);
 	ok("metrics: GPU power is rail 0", r.gpu_power.have && r.gpu_power.value == 96.25);
 	ok("metrics: fan in percent", r.fan.have && r.fan.value > 33.0 && r.fan.value < 33.1);
 	ok("metrics: CPU load is the average in percent", r.cpu_load.have && r.cpu_load.value == 50.0);
 	ok("metrics: GPU clock in MHz", r.gpu_clock.have && r.gpu_clock.value == 2150.0);
-	ok("metrics: fps", r.fps.have && r.fps.value > 59.8);
-	ok("metrics: free space on /user", r.free_space.have && r.free_space.value == 179000000000.0);
-	ok("metrics: free space on USB; no extended storage", r.free_usb.have && r.free_usb.value == 439337484288.0 && !r.free_ext.have);
+	ok("metrics: fps, fps_min and frametime", r.fps.have && r.fps.value > 59.8 && r.fps_min.have && r.fps_min.value > 54.0 &&
+	                                              r.frametime.have && r.frametime.value > 16.6);
+	ok("metrics: operating hours and power cycles", r.operating_hours.have && r.operating_hours.value == 100.0 &&
+	                                                    r.power_cycles.have && r.power_cycles.value == 420.0);
+	ok("metrics: direct memory free and wired memory", r.direct_memory_free.have && r.direct_memory_free.value == 5e9 &&
+	                                                       r.wired_memory.have && r.wired_memory.value == 2.5e9);
+	ok("metrics: usb and disc drive power", r.have_usb_power && r.usb_power && r.have_disc_power && !r.disc_power);
+	ok("metrics: netctl wifi, rssi and active user", strcmp(r.net_device, "wifi") == 0 && r.wifi_rssi.have &&
+	                                                     r.wifi_rssi.value == 84.0 && strcmp(r.active_user, "PlayerOne") == 0);
+	ok("metrics: optional failed collector (fps) ignored", r.failed_collectors[0] == 0);
+	ok("metrics: free space on /user, M.2, USB1 and USB2", r.free_space.have && r.free_space.value == 179000000000.0 &&
+	                                                           r.free_m2.have && r.free_m2.value == 900000000000.0 &&
+	                                                           r.free_usb.have && r.free_usb.value == 439337484288.0 &&
+	                                                           r.free_usb1.have && r.free_usb1.value == 120000000000.0 && !r.free_ext.have);
 	ok("metrics: the game and its name", r.game_running && strcmp(r.game_id, "PPSA00001") == 0 &&
 	                                         strcmp(r.game_name, "A \\\"quoted\\\" game") == 0);
-	ok("metrics: model and firmware", strcmp(r.model, "CFI-7121") == 0 && strcmp(r.firmware, "13.60") == 0);
-	ok("metrics: exporter version", strcmp(r.exporter_version, "0.3.0") == 0);
+	ok("metrics: model and firmware", strcmp(r.model, "CFI-7121") == 0 && strcmp(r.firmware, "14.42") == 0);
+	ok("metrics: exporter version", strcmp(r.exporter_version, "0.3.2+1442") == 0);
 	ok("metrics: the network address, not loopback", strcmp(r.address, "192.168.68.125") == 0);
+
+	/* Escaped trailing backslash inside Prometheus label must not eat the closing quote. */
+	memset(&r, 0, sizeof(r));
+	const char* bs = "ps5_game_running 1\nps5_game_info{title_id=\"PPSA00002\"} 1\n"
+	                 "ps5_shadowmount_game_info{title_id=\"PPSA00002\",name=\"Ends\\\\\",platform=\"ps5\"} 1\n"
+	                 "ps5_exporter_collector_success{collector=\"fan\"} 0\n";
+	sources_parse_metrics(bs, strlen(bs), &r);
+	ok("metrics: label ending with escaped backslash parsed", strcmp(r.game_name, "Ends\\\\") == 0);
+	ok("metrics: core failed collector reported", strcmp(r.failed_collectors, "fan") == 0);
+
+	/* ps5-signal /status parsing */
+	const char* sig = "{\"service\":\"ps5-signal\",\"version\":\"0.2.1+1442\",\"beep\":{\"playing\":false,\"volume\":2},"
+	                  "\"led\":{\"color\":{\"held\":{\"blue\":10,\"white\":20,\"amber\":30}}},"
+	                  "\"temperature\":{\"cpu\":50,\"soc\":55,\"led\":true,\"cool\":45,\"warm\":70}}";
+	sources_parse_signal_status(sig, strlen(sig), &r);
+	ok("signal status: volume, temp_led and held color", r.signal_beeper_volume == 2 && r.signal_temp_led &&
+	                                                         r.signal_led_held && r.signal_blue == 10 &&
+	                                                         r.signal_white == 20 && r.signal_amber == 30);
 	memset(&r, 0, sizeof(r));
 	const char* odd = "ps5_network_info{device=\"x\",address=\"999.1.1.1\"} 1\n"
 	                  "ps5_network_info{device=\"y\",address=\"10.0.0\"} 1\n";
@@ -188,7 +238,7 @@ static void test_discovery(void)
 	                                               strstr(storage, "\"state_topic\":\"ps5/aabbccddeeff/state\""));
 	ok("discovery: device with the model", strstr(storage, "\"model\":\"CFI-7121\"") != NULL);
 
-	/* The power buttons: there with power actions on, an empty (removing) config without; nothing else changes. */
+	/* The power buttons (rest, power_off, close_game): there with power actions on, empty without. */
 	int buttons_on = 0, emptied = 0, others_kept = 1;
 	for (int i = 0; i < discovery_count(); i++) {
 		Buf on, off;
@@ -196,7 +246,8 @@ static void test_discovery(void)
 		buf_init(&on, a, sizeof(a));
 		buf_init(&off, z, sizeof(z));
 		discovery_message(i, "aabbccddeeff", &r, true, "0.1.0", topic, sizeof(topic), &on);
-		const int power = strstr(topic, "/rest/config") != NULL || strstr(topic, "/power_off/config") != NULL;
+		const int power = strstr(topic, "/rest/config") != NULL || strstr(topic, "/power_off/config") != NULL ||
+		                  strstr(topic, "/close_game/config") != NULL;
 		discovery_message(i, "aabbccddeeff", &r, false, "0.1.0", topic, sizeof(topic), &off);
 		if (power) {
 			buttons_on += strstr(a, "\"command_topic\":\"ps5/aabbccddeeff/command/") != NULL &&
@@ -208,11 +259,11 @@ static void test_discovery(void)
 		if (strstr(topic, "/ip_address/config"))
 			ok("discovery: the IP address keeps its value (no availability)", strstr(a, "availability") == NULL);
 	}
-	ok("discovery: rest mode and power off buttons with power actions on", buttons_on == 2);
-	ok("discovery: both removed with power actions off", emptied == 2);
+	ok("discovery: rest, power off and close game with power on", buttons_on == 3);
+	ok("discovery: all three removed with power actions off", emptied == 3);
 	ok("discovery: the other entities do not depend on it", others_kept);
 
-	int events_found = 0, notify_template = 0;
+	int events_found = 0, notify_template = 0, light_found = 0, image_found = 0;
 	for (int i = 0; i < discovery_count(); i++) {
 		buf_init(&b, storage, sizeof(storage));
 		discovery_message(i, "aabbccddeeff", &r, true, "0.1.0", topic, sizeof(topic), &b);
@@ -223,10 +274,34 @@ static void test_discovery(void)
 			       strstr(storage, "command_topic") == NULL);
 		events_found += strncmp(topic, "homeassistant/event/", 20) == 0;
 		if (strstr(topic, "/notify/config"))
-			notify_template = strstr(storage, "\"command_template\":\"{{ {'message': value} | to_json }}\"") != NULL;
+			notify_template = strstr(storage, "\"command_template\":\"{{ {'message': value} | to_json(ensure_ascii=false) }}\"") != NULL;
+		if (strstr(topic, "/led/config"))
+			light_found = strstr(storage, "\"schema\":\"json\"") && strstr(storage, "\"state_topic\":\"ps5/aabbccddeeff/led/state\"");
+		if (strstr(topic, "/game_icon/config"))
+			image_found = strstr(storage, "\"image_topic\":\"ps5/aabbccddeeff/game_icon\"") && strstr(storage, "command_topic") == NULL;
 	}
-	ok("discovery: four event entities", events_found == 4);
-	ok("discovery: notify wraps the message in JSON", notify_template);
+	ok("discovery: five event entities (incl. media)", events_found == 5);
+	ok("discovery: notify wraps with to_json(ensure_ascii=false)", notify_template);
+	ok("discovery: native JSON light entity", light_found);
+	ok("discovery: game cover image entity", image_found);
+
+	/* RGB -> PS5 LED channel mapping and LED state JSON. */
+	int bl, wh, am;
+	discovery_rgb_to_led(0, 0, 255, 255, &bl, &wh, &am);
+	ok("led rgb: pure blue", bl == 255 && wh == 0 && am == 0);
+	discovery_rgb_to_led(255, 255, 255, 128, &bl, &wh, &am);
+	ok("led rgb: white at half brightness", bl == 0 && wh == 128 && am == 0);
+	discovery_rgb_to_led(255, 100, 0, 255, &bl, &wh, &am);
+	ok("led rgb: warm orange maps to amber", bl == 0 && wh == 0 && am == 255);
+	r.signal = true;
+	r.signal_led_held = true;
+	r.signal_blue = 255;
+	r.signal_white = 0;
+	r.signal_amber = 200;
+	buf_init(&b, storage, sizeof(storage));
+	discovery_led_state(&r, &b);
+	ok("led state: valid JSON with rgb color", valid_json(storage) && strstr(storage, "\"state\":\"ON\"") && strstr(storage, "\"r\":200"));
+	r.signal = false;
 
 	buf_init(&b, storage, sizeof(storage));
 	discovery_state(&r, &b);
@@ -255,6 +330,10 @@ static void test_commands(void)
 	ok("notify: text", c.kind == COMMAND_NOTIFY && strcmp(c.text, "Someone is at the door") == 0);
 	ok("notify: UTF-8 accepted", cmd("ps5/aabbccddeeff/command/notify", "Er staat iemand aan de deur \xF0\x9F\x9A\xAA").kind == COMMAND_NOTIFY);
 	ok("notify: broken UTF-8 refused", cmd("ps5/aabbccddeeff/command/notify", "bad \xC3").kind == COMMAND_NONE);
+	ok("notify: overlong/surrogate UTF-8 refused",
+	   cmd("ps5/aabbccddeeff/command/notify", "a\xC0\x80" "b").kind == COMMAND_NONE &&
+	       cmd("ps5/aabbccddeeff/command/notify", "a\xED\xA0\x80" "b").kind == COMMAND_NONE &&
+	       cmd("ps5/aabbccddeeff/command/notify", "a\xF5\x80\x80\x80" "b").kind == COMMAND_NONE);
 	ok("notify: control characters refused", cmd("ps5/aabbccddeeff/command/notify", "a\x07" "b").kind == COMMAND_NONE);
 	ok("notify: empty refused", cmd("ps5/aabbccddeeff/command/notify", "").kind == COMMAND_NONE);
 	static char longer[300];
@@ -269,6 +348,9 @@ static void test_commands(void)
 	c = cmd("ps5/aabbccddeeff/command/notify", "{\"message\":\"a\\tb\\r\\nc\"}");
 	ok("notify: a tab becomes a space, a carriage return is dropped",
 	   c.kind == COMMAND_NOTIFY && strcmp(c.text, "a b\nc") == 0);
+	ok("notify: only carriage returns refused", cmd("ps5/aabbccddeeff/command/notify", "{\"message\":\"\\r\\r\"}").kind == COMMAND_NONE);
+	ok("notify: non-string non-null title refused", cmd("ps5/aabbccddeeff/command/notify", "{\"title\":123,\"message\":\"ok\"}").kind == COMMAND_NONE);
+	ok("notify: trailing backslash JSON refused safely", cmd("ps5/aabbccddeeff/command/notify", "{\"message\":\"abc\\").kind == COMMAND_NONE);
 	c = cmd("ps5/aabbccddeeff/command/notify", "{\"title\":null,\"message\":\"No title\"}");
 	ok("notify: JSON without a title", c.kind == COMMAND_NOTIFY && c.title[0] == 0 && strcmp(c.text, "No title") == 0);
 	ok("notify: JSON without a message refused", cmd("ps5/aabbccddeeff/command/notify", "{\"title\":\"x\"}").kind == COMMAND_NONE);
@@ -282,6 +364,23 @@ static void test_commands(void)
 	ok("colour: a preset", c.kind == COMMAND_COLOUR && bl == 255 && w == 80 && a == 200);
 	ok("colour: System is preset 0", cmd("ps5/aabbccddeeff/command/colour", "System").colour == 0);
 	ok("colour: unknown refused", cmd("ps5/aabbccddeeff/command/colour", "Green").kind == COMMAND_NONE);
+	/* Native MQTT light, temperature_led, beeper_volume, close_game */
+	c = cmd("ps5/aabbccddeeff/command/led", "{\"state\":\"ON\",\"brightness\":255,\"color\":{\"r\":0,\"g\":0,\"b\":255}}");
+	ok("led: JSON RGB blue", c.kind == COMMAND_LED && c.flag && c.led_has_color && c.blue == 255 && c.white == 0 && c.amber == 0);
+	c = cmd("ps5/aabbccddeeff/command/led", "{\"state\":\"ON\",\"effect\":\"Temperature\"}");
+	ok("led: effect Temperature", c.kind == COMMAND_LED && c.flag && c.led_effect == LED_EFFECT_TEMPERATURE);
+	c = cmd("ps5/aabbccddeeff/command/led", "{\"state\":\"OFF\"}");
+	ok("led: OFF", c.kind == COMMAND_LED && !c.flag);
+	ok("led: unknown effect refused", cmd("ps5/aabbccddeeff/command/led", "{\"state\":\"ON\",\"effect\":\"Disco\"}").kind == COMMAND_NONE);
+	c = cmd("ps5/aabbccddeeff/command/temperature_led", "ON");
+	ok("temperature_led: ON/OFF", c.kind == COMMAND_TEMP_LED && c.flag &&
+	                                  cmd("ps5/aabbccddeeff/command/temperature_led", "OFF").kind == COMMAND_TEMP_LED &&
+	                                  !cmd("ps5/aabbccddeeff/command/temperature_led", "OFF").flag);
+	c = cmd("ps5/aabbccddeeff/command/beeper_volume", "Low");
+	ok("beeper_volume: Low is 2", c.kind == COMMAND_BEEPER_VOLUME && c.volume == 2);
+	ok("beeper_volume: invalid refused", cmd("ps5/aabbccddeeff/command/beeper_volume", "Loud").kind == COMMAND_NONE);
+	ok("close_game on PRESS", cmd("ps5/aabbccddeeff/command/close_game", "PRESS").kind == COMMAND_CLOSE_GAME);
+	ok("close_game refuses non-PRESS", cmd("ps5/aabbccddeeff/command/close_game", "go").kind == COMMAND_NONE);
 	ok("rest mode on PRESS", cmd("ps5/aabbccddeeff/command/rest", "PRESS").kind == COMMAND_REST);
 	ok("power off on PRESS", cmd("ps5/aabbccddeeff/command/power_off", "PRESS").kind == COMMAND_POWER_OFF);
 	ok("rest mode: anything but PRESS refused", cmd("ps5/aabbccddeeff/command/rest", "press").kind == COMMAND_NONE &&
@@ -313,6 +412,7 @@ static void test_config(void)
 	       strcmp(c.host, "homeassistant.local") == 0);
 	const char* bad[] = {
 		"{\"host\":\"evil host\"}", "{\"host\":\"\"}", "{\"port\":0}", "{\"port\":70000}", "{\"interval\":1}",
+		"{\"game_interval\":1}", "{\"thermal_alert_c\":40}", "{\"protect_storage_sleep\":1}",
 		"{\"password\":\"with \\\"quote\"}", "{\"username\":5}", "[]", "not json",
 		"{\"power_actions\":1}", "{\"power_actions\":\"true\"}",
 	};
@@ -325,9 +425,10 @@ static void test_config(void)
 		}
 	}
 	ok("config: invalid ones refused and nothing changed", refused);
-	const char* power_on = "{\"power_actions\":true}";
-	ok("config: power actions switched on", config_parse(power_on, strlen(power_on), &c, error, sizeof(error)) &&
-	                                           c.power_actions && strcmp(c.password, "s3cret!") == 0);
+	const char* power_on = "{\"power_actions\":true,\"game_interval\":3,\"protect_storage_sleep\":false,\"thermal_alert_c\":85}";
+	ok("config: extended fields parsed", config_parse(power_on, strlen(power_on), &c, error, sizeof(error)) &&
+	                                         c.power_actions && c.game_interval == 3 && !c.protect_storage_sleep &&
+	                                         c.thermal_alert_c == 85 && strcmp(c.password, "s3cret!") == 0);
 	ok("config: save", config_save(&c, error, sizeof(error)));
 	config loaded;
 	ok("config: load what was saved", config_load(&loaded, error, sizeof(error)) && memcmp(&loaded, &c, sizeof(c)) == 0);
@@ -479,12 +580,13 @@ static void test_events(void)
 	ok("storage: a job running at the baseline is sent when it ends", events_from_storage(&fresh, &st, out, 8) == 1);
 
 	const char* answer =
-		"{\"status\":0,\"job_id\":2,\"operation\":\"copy\",\"state\":\"completed\",\"active\":false,"
+		"{\"status\":0,\"job_id\":2,\"operation\":\"copy\",\"state\":\"completed\",\"active\":true,"
 		"\"title_id\":\"PPSA02225\",\"destination\":\"\\/mnt\\/usb0\\/data\\/etaHEN\\/games\\/PPSA02225 GOT.ffpfsc\","
-		"\"progress_percent\":100.0,\"result_status\":0,\"result_error\":\"\"}";
+		"\"progress_percent\":72.5,\"result_status\":0,\"result_error\":\"\"}";
 	sources_parse_storage(answer, &st);
-	ok("storage: ShadowMountPlus' answer, fractions and escaped slashes",
-	   st.have && st.job_id == 2 && strcmp(st.state, "completed") == 0 && strcmp(st.operation, "copy") == 0 &&
+	ok("storage: ShadowMountPlus' answer, progress and active",
+	   st.have && st.active && st.have_progress && st.progress_percent == 72.5 && st.job_id == 2 &&
+	       strcmp(st.state, "completed") == 0 && strcmp(st.operation, "copy") == 0 &&
 	       strcmp(st.title_id, "PPSA02225") == 0 &&
 	       strcmp(st.destination, "/mnt/usb0/data/etaHEN/games/PPSA02225 GOT.ffpfsc") == 0 && st.error[0] == 0);
 	sources_parse_storage("{\"status\":2,\"error\":\"storage job not found\"}", &st);
@@ -670,6 +772,99 @@ static void test_chain(void)
 	ok("command: start a payload", c.kind == COMMAND_START_PAYLOAD && strcmp(c.text, "payload_ps5_signal") == 0);
 	ok("command: a payload object with odd characters", cmd("ps5/aabbccddeeff/command/start/../x", "PRESS").kind == COMMAND_NONE);
 	ok("command: a start needs PRESS", cmd("ps5/aabbccddeeff/command/start/payload_x", "go").kind == COMMAND_NONE);
+
+	/* pldmgr autoload + slot resolution */
+	mkdir("build/pldmgr", 0755);
+	mkdir("build/pldmgr/payloads", 0755);
+	mkdir("build/pldmgr/payloads/local", 0755);
+	mkdir("build/pldmgr/payloads/local/ps5-exporter", 0755);
+	mkdir("build/pldmgr/payloads/repo", 0755);
+	mkdir("build/pldmgr/payloads/repo/etahen@abcd1234", 0755);
+	FILE* f = fopen("build/pldmgr/payloads/local/ps5-exporter/ps5-exporter.elf", "wb");
+	if (f) { fwrite("\x7f""ELF", 1, 4, f); fclose(f); }
+	f = fopen("build/pldmgr/payloads/local/ps5-exporter/meta.json", "wb");
+	if (f) { fputs("{\"filename\":\"ps5-exporter.elf\"}", f); fclose(f); }
+	f = fopen("build/pldmgr/payloads/repo/etahen@abcd1234/etaHEN-14.42.elf", "wb");
+	if (f) { fwrite("\x7f""ELF", 1, 4, f); fclose(f); }
+	const char* pld_list = "!2000\nrepo/etahen@abcd1234\nlocal/ps5-exporter\n";
+	chain_payload pld[CHAIN_MAX];
+	int pn = chain_parse(pld_list, strlen(pld_list), "build/pldmgr", pld, CHAIN_MAX);
+	ok("chain pldmgr: resolved local and repo slots",
+	   pn == 2 && strcmp(pld[0].key, "etahen") == 0 && !pld[0].can_start &&
+	       strcmp(pld[1].key, "ps5-exporter") == 0 && pld[1].can_start &&
+	       strstr(pld[1].path, "ps5-exporter.elf") != NULL);
+	pn = chain_scan_pldmgr("build/pldmgr/payloads", pld, CHAIN_MAX);
+	ok("chain pldmgr: fallback directory scan finds both slots", pn == 2);
+}
+
+/* ----------------------------------------------------- HTTP, appdb, media */
+
+static void test_http_appdb_media(void)
+{
+	/* BUG-01: Content-Length integer overflow protection */
+	size_t want = 0;
+	const char* ok_hdr = "PUT /config HTTP/1.0\r\nContent-Length: 42\r\n\r\n";
+	const char* end = strstr(ok_hdr, "\r\n\r\n");
+	ok("http: normal Content-Length accepted",
+	   http_parse_content_length(ok_hdr, end, (size_t)(end + 4 - ok_hdr), 8192, &want) == 0 && want == 42);
+	const char* huge_hdr = "PUT /config HTTP/1.0\r\nContent-Length: 18446744073709551615\r\n\r\n";
+	end = strstr(huge_hdr, "\r\n\r\n");
+	ok("http: SIZE_MAX Content-Length rejected (413)",
+	   http_parse_content_length(huge_hdr, end, (size_t)(end + 4 - huge_hdr), 8192, &want) == 413);
+	const char* wrap_hdr = "PUT /config HTTP/1.0\r\nContent-Length: 18446744073709551560\r\n\r\n";
+	end = strstr(wrap_hdr, "\r\n\r\n");
+	ok("http: wrap-around Content-Length rejected (413)",
+	   http_parse_content_length(wrap_hdr, end, (size_t)(end + 4 - wrap_hdr), 8192, &want) == 413);
+	const char* neg_hdr = "PUT /config HTTP/1.0\r\nContent-Length: -5\r\n\r\n";
+	end = strstr(neg_hdr, "\r\n\r\n");
+	ok("http: negative Content-Length rejected (400)",
+	   http_parse_content_length(neg_hdr, end, (size_t)(end + 4 - neg_hdr), 8192, &want) == 400);
+
+	/* F-06: appinfo.db read-only copy + merge with ShadowMount */
+	const char* appdb_file = "build/appinfo-test.db";
+	remove(appdb_file);
+	sqlite3* db = NULL;
+	sqlite3_open(appdb_file, &db);
+	sqlite3_exec(db,
+	             "CREATE TABLE tbl_appinfo(titleId TEXT, key TEXT, val TEXT);"
+	             "INSERT INTO tbl_appinfo VALUES ('PPSA01234','TITLE','Astro Bot'),"
+	             "('PPSA00001','TITLE','Official Name'),('PPSA99999','OTHER','Ignore');",
+	             NULL, NULL, NULL);
+	sqlite3_close(db);
+	appdb_reader ar;
+	appdb_init(&ar, appdb_file, NULL);
+	ok("appdb: reads titles from appinfo.db copy", appdb_refresh(&ar) == 2 &&
+	                                                 strcmp(appdb_lookup_name(&ar, "PPSA01234"), "Astro Bot") == 0);
+	game_entry sm[1] = { { "PPSA00001", "PPSA00001" } };
+	game_entry merged[8];
+	int mn = appdb_merge_games(sm, 1, ar.cached, ar.cached_count, merged, 8);
+	ok("appdb: merges, deduplicates, prefers real name, sorts",
+	   mn == 2 && strcmp(merged[0].title_id, "PPSA01234") == 0 && strcmp(merged[1].name, "Official Name") == 0);
+	remove(appdb_file);
+
+	/* F-09: media watcher (screenshots & video clips) */
+	mkdir("build/media", 0755);
+	mkdir("build/media/photo", 0755);
+	mkdir("build/media/video", 0755);
+	remove("build/media/photo/shot1.png");
+	remove("build/media/video/clip1.mp4");
+	media_watcher mw;
+	media_init(&mw, "build/media/photo", "build/media/video");
+	console_event ev[4];
+	ok("media: baseline emits no events", media_poll(&mw, ev, 4) == 0);
+	usleep(20000);
+	FILE* pf = fopen("build/media/photo/shot1.png", "wb");
+	if (pf) { fputs("png", pf); fclose(pf); }
+	FILE* vf = fopen("build/media/video/clip1.mp4", "wb");
+	if (vf) { fputs("mp4", vf); fclose(vf); }
+	int me = media_poll(&mw, ev, 4);
+	ok("media: detects new screenshot and video clip",
+	   me == 2 && strcmp(ev[0].object, "media") == 0 && strstr(ev[0].payload, "\"event_type\":\"screenshot\"") &&
+	       strstr(ev[0].payload, "shot1.png") && strstr(ev[1].payload, "\"event_type\":\"video\"") &&
+	       strstr(ev[1].payload, "clip1.mp4"));
+	ok("media: unchanged directories emit nothing", media_poll(&mw, ev, 4) == 0);
+	remove("build/media/photo/shot1.png");
+	remove("build/media/video/clip1.mp4");
 }
 
 int main(void)
@@ -682,6 +877,7 @@ int main(void)
 	test_events();
 	test_notifications();
 	test_chain();
+	test_http_appdb_media();
 	printf("\n%s (%d failure%s)\n", g_failures ? "FAIL" : "PASS", g_failures, g_failures == 1 ? "" : "s");
 	return g_failures != 0;
 }

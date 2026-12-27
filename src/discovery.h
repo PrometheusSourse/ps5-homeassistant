@@ -30,6 +30,10 @@ bool discovery_message(int index, const char* id, const readings* r, bool power_
                        size_t topic_cap, Buf* payload);
 /* The state message. */
 void discovery_state(const readings* r, Buf* payload);
+/* The MQTT JSON light state message for ps5/<id>/led/state. */
+void discovery_led_state(const readings* r, Buf* payload);
+/* Converts RGB (0-255) and brightness (0-255) into PS5 LED channels (blue, white, amber, 0-255). */
+void discovery_rgb_to_led(int r, int g, int b, int brightness, int* blue, int* white, int* amber);
 
 /* The boot chain's payloads (decision log D14): a status binary_sensor each on ps5/<id>/payloads, and a start
    button (ps5/<id>/command/start/<object>) for those that may be started. */
@@ -56,18 +60,34 @@ typedef enum {
 	COMMAND_BEEP,
 	COMMAND_BLINK,
 	COMMAND_COLOUR,
+	COMMAND_LED,           /* MQTT JSON light: led_on, led_effect, blue/white/amber */
+	COMMAND_TEMP_LED,      /* flag: true=ON, false=OFF */
+	COMMAND_BEEPER_VOLUME, /* volume: 0=High, 1=Medium, 2=Low */
 	COMMAND_REST,
 	COMMAND_POWER_OFF,
+	COMMAND_CLOSE_GAME,
 	COMMAND_START_PAYLOAD, /* text: the payload's object id */
 	COMMAND_SELECT_GAME,   /* text: the chosen title ID */
 	COMMAND_START_GAME
 } command_kind;
+
+typedef enum {
+	LED_EFFECT_NONE,
+	LED_EFFECT_SYSTEM,
+	LED_EFFECT_TEMPERATURE,
+	LED_EFFECT_BLINK
+} led_effect_kind;
 
 typedef struct {
 	command_kind kind;
 	char text[257];     /* COMMAND_NOTIFY: the message; START_PAYLOAD: the object id; SELECT_GAME: the title ID */
 	char title[65];     /* COMMAND_NOTIFY: its title, "" for the default */
 	int colour;         /* COMMAND_COLOUR: index into the presets */
+	bool flag;          /* COMMAND_TEMP_LED / COMMAND_LED state (ON/OFF) */
+	bool led_has_color; /* COMMAND_LED: color/brightness specified */
+	int blue, white, amber;
+	led_effect_kind led_effect;
+	int volume;         /* COMMAND_BEEPER_VOLUME: 0..2 */
 } command;
 
 /* The light presets the "Light colour" select offers. Index 0 is "System" (the console's own light). */
